@@ -203,8 +203,10 @@ defmodule SexySpex do
 
   @doc false
   defmacro __using__(opts) do
+    async = Keyword.get(opts, :async, false)
+
     quote do
-      use ExUnit.Case, async: false
+      use ExUnit.Case, async: unquote(async)
       import SexySpex.DSL
       require Logger
 
