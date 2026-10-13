@@ -18,6 +18,21 @@ defmodule Mix.Tasks.Compile.SpexTest do
                Mix.Tasks.Compile.Spex.run(["--spex-pattern", "nonexistent/**/*.exs"])
     end
 
+    test "an unchanged spex file is not compiled again; a changed one is" do
+      dir = Path.join(System.tmp_dir!(), "spex_cache_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf(dir) end)
+      file = Path.join(dir, "cached_spex.exs")
+      pattern = Path.join(dir, "*.exs")
+
+      File.write!(file, "defmodule SpexCacheProbe#{System.unique_integer([:positive])} do\nend\n")
+      assert {:ok, []} = Mix.Tasks.Compile.Spex.run(["--spex-pattern", pattern])
+      assert {:noop, []} = Mix.Tasks.Compile.Spex.run(["--spex-pattern", pattern])
+
+      File.write!(file, "defmodule SpexCacheProbe#{System.unique_integer([:positive])} do\nend\n")
+      assert {:ok, []} = Mix.Tasks.Compile.Spex.run(["--spex-pattern", pattern])
+    end
+
     test "diagnostics/0 returns stored diagnostics" do
       # After a run, diagnostics should be available
       Mix.Tasks.Compile.Spex.run([])

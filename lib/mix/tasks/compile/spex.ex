@@ -110,6 +110,16 @@ defmodule Mix.Tasks.Compile.Spex do
     :persistent_term.get({__MODULE__, :diagnostics}, [])
   end
 
+  # Each run used to compile every spex file, ~28s on a project with 1,700 of
+  # them, on every test-env invocation. A file's findings depend on its own
+  # source and on the boundary view, so the manifest keeps each file's content
+  # hash and findings beside a key for the view: an unchanged file under an
+  # unchanged view is not compiled again. Any change to a boundary's deps or
+  # exports, or to which boundary a module belongs, recompiles everything.
+  #
+  # What this gives up: a compile warning that a library change causes in an
+  # unchanged spex (a call to a function since removed) is not reported until
+  # that spex changes or the view does. Running it still fails.
   defp compile_exs_files(pattern, boundary_override) do
     files = Path.wildcard(pattern)
 
@@ -117,37 +127,128 @@ defmodule Mix.Tasks.Compile.Spex do
       {:noop, []}
     else
       Mix.Task.run("loadpaths")
-
-      # Boundary (and similar tracers) unregister themselves after :elixir finishes.
-      # We temporarily re-add them so spex files get boundary-checked too.
-      original_tracers = Code.get_compiler_option(:tracers)
-      tracers = add_known_tracers(original_tracers)
-
-      # Re-initialize Boundary's CompilerState if available.
-      # The ETS table gets cleaned up after the main :elixir compiler finishes,
-      # so we need to re-initialize it before compiling spex files.
       ensure_boundary_state_initialized()
 
-      Code.put_compiler_option(:tracers, tracers)
+      hashes = Map.new(files, &{&1, file_hash(&1)})
+      view_key = view_key(boundary_override)
+      cached = cached_files(read_manifest(), view_key)
+      stale = Enum.reject(files, &fresh?(cached, &1, hashes))
 
-      result =
-        case Kernel.ParallelCompiler.compile(files,
-               return_diagnostics: true,
-               tracers: tracers
-             ) do
-          {:ok, modules, %{compile_warnings: warnings}} ->
-            compile_diags = normalize_diagnostics(warnings)
-            boundary_diags = run_boundary_check(modules, boundary_override)
-            {:ok, compile_diags ++ boundary_diags}
+      # Findings for files not compiled this run are printed as a compile would
+      # have printed them, so a warning does not disappear once it is cached.
+      files
+      |> Enum.reject(&(&1 in stale))
+      |> Enum.flat_map(&elem(cached[&1], 1))
+      |> print_diagnostics()
 
-          {:error, errors, %{compile_warnings: warnings}} ->
-            {:error, normalize_diagnostics(errors ++ warnings)}
+      if stale == [] do
+        {:noop, Enum.flat_map(files, &elem(cached[&1], 1))}
+      else
+        case compile_and_check(stale, boundary_override) do
+          {:ok, diags} ->
+            by_file = Enum.group_by(diags, &diag_file/1)
+
+            entries =
+              files
+              |> Enum.reject(&(&1 in stale))
+              |> Map.new(&{&1, cached[&1]})
+              |> Map.merge(Map.new(stale, &{&1, {hashes[&1], Map.get(by_file, &1, [])}}))
+
+            write_manifest(view_key, entries)
+            {:ok, Enum.flat_map(files, &elem(entries[&1], 1))}
+
+          {:error, diags} ->
+            {:error, diags}
         end
-
-      Code.put_compiler_option(:tracers, original_tracers)
-
-      result
+      end
     end
+  end
+
+  defp compile_and_check(files, boundary_override) do
+    # Boundary (and similar tracers) unregister themselves after :elixir finishes.
+    # We temporarily re-add them so spex files get boundary-checked too.
+    original_tracers = Code.get_compiler_option(:tracers)
+    tracers = add_known_tracers(original_tracers)
+    Code.put_compiler_option(:tracers, tracers)
+
+    result =
+      case Kernel.ParallelCompiler.compile(files,
+             return_diagnostics: true,
+             tracers: tracers
+           ) do
+        {:ok, modules, %{compile_warnings: warnings}} ->
+          compile_diags = normalize_diagnostics(warnings)
+          boundary_diags = run_boundary_check(modules, boundary_override)
+          {:ok, compile_diags ++ boundary_diags}
+
+        {:error, errors, %{compile_warnings: warnings}} ->
+          {:error, normalize_diagnostics(errors ++ warnings)}
+      end
+
+    Code.put_compiler_option(:tracers, original_tracers)
+    result
+  end
+
+  @manifest_version 1
+
+  defp manifest_path, do: Path.join(Mix.Project.manifest_path(), "compile.spex")
+
+  defp read_manifest do
+    with {:ok, binary} <- File.read(manifest_path()),
+         %{version: @manifest_version} = manifest <- safe_binary_to_term(binary) do
+      manifest
+    else
+      _ -> nil
+    end
+  end
+
+  defp safe_binary_to_term(binary) do
+    :erlang.binary_to_term(binary)
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp write_manifest(view_key, entries) do
+    File.mkdir_p!(Path.dirname(manifest_path()))
+
+    File.write!(
+      manifest_path(),
+      :erlang.term_to_binary(%{version: @manifest_version, view: view_key, files: entries})
+    )
+  end
+
+  # A view nobody could build has no key, and nothing is trusted against it.
+  defp cached_files(%{view: key, files: files}, key) when not is_nil(key), do: files
+  defp cached_files(_manifest, _key), do: %{}
+
+  defp fresh?(cached, file, hashes) do
+    case Map.fetch(cached, file) do
+      {:ok, {hash, _diags}} -> hash == hashes[file]
+      :error -> false
+    end
+  end
+
+  defp file_hash(file), do: :crypto.hash(:sha256, File.read!(file))
+
+  defp diag_file(%{file: file}) when is_binary(file), do: Path.relative_to_cwd(file)
+  defp diag_file(_diag), do: nil
+
+  # The boundary definitions (without positions) and which boundary each module
+  # belongs to: everything a spex file's boundary findings are judged against.
+  defp view_key(boundary_override) do
+    if Code.ensure_loaded?(Boundary.Mix.View) do
+      apply(Boundary.Mix, :load_app, [])
+      view = apply(Boundary.Mix.View, :build, [])
+
+      boundaries =
+        Map.new(view.classifier.boundaries, fn {name, boundary} ->
+          {name, Map.drop(boundary, [:file, :line, :errors])}
+        end)
+
+      :erlang.phash2({boundary_override, boundaries, view.classifier.modules})
+    end
+  rescue
+    _ -> nil
   end
 
   defp ensure_boundary_state_initialized do
