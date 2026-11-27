@@ -86,24 +86,36 @@ defmodule Mix.Tasks.Compile.Spex do
 
   defp do_run(argv) do
     {args, _, _} = OptionParser.parse(argv, @opts)
-    config = Keyword.get(Mix.Project.config(), :spex, [])
+    [first | rest] = targets(Keyword.get(Mix.Project.config(), :spex, []))
 
-    pattern =
-      Keyword.get(args, :spex_pattern, Keyword.get(config, :pattern))
+    first =
+      first
+      |> Keyword.put(:pattern, Keyword.get(args, :spex_pattern, first[:pattern]))
+      |> Keyword.put(:manifest, "compile.spex")
 
-    boundary_override = Keyword.get(config, :boundary)
+    rest = Enum.map(rest, &Keyword.put(&1, :manifest, "compile.spex.#{inspect(&1[:boundary])}"))
 
-    result =
-      if is_nil(pattern) do
-        {:noop, []}
-      else
-        compile_exs_files(pattern, boundary_override)
+    results =
+      for target <- [first | rest] do
+        if is_nil(target[:pattern]), do: {:noop, []}, else: compile_exs_files(target)
       end
 
-    {status, diags} = result
+    status =
+      cond do
+        Enum.any?(results, &(elem(&1, 0) == :error)) -> :error
+        Enum.any?(results, &(elem(&1, 0) == :ok)) -> :ok
+        true -> :noop
+      end
+
+    diags = Enum.flat_map(results, &elem(&1, 1))
     :persistent_term.put({__MODULE__, :diagnostics}, diags)
     {status, diags}
   end
+
+  # `spex:` is one target (`[pattern: ..., boundary: ...]`) or a list of them.
+  # A target's `strict: true` makes its boundary breaches errors, not warnings.
+  defp targets([first | _] = list) when is_list(first), do: list
+  defp targets(config), do: [config]
 
   @impl true
   def diagnostics do
@@ -120,8 +132,11 @@ defmodule Mix.Tasks.Compile.Spex do
   # What this gives up: a compile warning that a library change causes in an
   # unchanged spex (a call to a function since removed) is not reported until
   # that spex changes or the view does. Running it still fails.
-  defp compile_exs_files(pattern, boundary_override) do
-    files = Path.wildcard(pattern)
+  defp compile_exs_files(target) do
+    boundary_override = target[:boundary]
+    strict? = Keyword.get(target, :strict, false)
+    manifest = Path.join(Mix.Project.manifest_path(), target[:manifest])
+    files = Path.wildcard(target[:pattern])
 
     if Enum.empty?(files) do
       {:noop, []}
@@ -131,7 +146,7 @@ defmodule Mix.Tasks.Compile.Spex do
 
       hashes = Map.new(files, &{&1, file_hash(&1)})
       view_key = view_key(boundary_override)
-      cached = cached_files(read_manifest(), view_key)
+      cached = cached_files(read_manifest(manifest), view_key)
       stale = Enum.reject(files, &fresh?(cached, &1, hashes))
 
       # Findings for files not compiled this run are printed as a compile would
@@ -144,7 +159,7 @@ defmodule Mix.Tasks.Compile.Spex do
       if stale == [] do
         {:noop, Enum.flat_map(files, &elem(cached[&1], 1))}
       else
-        case compile_and_check(stale, boundary_override) do
+        case compile_and_check(stale, boundary_override, strict?) do
           {:ok, diags} ->
             by_file = Enum.group_by(diags, &diag_file/1)
 
@@ -154,7 +169,7 @@ defmodule Mix.Tasks.Compile.Spex do
               |> Map.new(&{&1, cached[&1]})
               |> Map.merge(Map.new(stale, &{&1, {hashes[&1], Map.get(by_file, &1, [])}}))
 
-            write_manifest(view_key, entries)
+            write_manifest(manifest, view_key, entries)
             {:ok, Enum.flat_map(files, &elem(entries[&1], 1))}
 
           {:error, diags} ->
@@ -164,7 +179,29 @@ defmodule Mix.Tasks.Compile.Spex do
     end
   end
 
-  defp compile_and_check(files, boundary_override) do
+  defp compile_and_check(files, boundary_override, strict?) do
+    loaded = MapSet.new(:code.all_loaded(), &elem(&1, 0))
+    result = do_compile_and_check(files, boundary_override)
+
+    # Compiled only to be checked: unload them, so the run that loads the same
+    # files (`mix test`, `mix spex`) does not warn that it redefines them.
+    for {module, ~c""} <- :code.all_loaded(), not MapSet.member?(loaded, module) do
+      :code.purge(module)
+      :code.delete(module)
+    end
+
+    case result do
+      {:ok, diags} when strict? ->
+        if Enum.any?(diags, &(&1.compiler_name == "boundary")),
+          do: {:error, Enum.map(diags, &%{&1 | severity: :error})},
+          else: {:ok, diags}
+
+      other ->
+        other
+    end
+  end
+
+  defp do_compile_and_check(files, boundary_override) do
     # Boundary (and similar tracers) unregister themselves after :elixir finishes.
     # We temporarily re-add them so spex files get boundary-checked too.
     original_tracers = Code.get_compiler_option(:tracers)
@@ -191,10 +228,8 @@ defmodule Mix.Tasks.Compile.Spex do
 
   @manifest_version 1
 
-  defp manifest_path, do: Path.join(Mix.Project.manifest_path(), "compile.spex")
-
-  defp read_manifest do
-    with {:ok, binary} <- File.read(manifest_path()),
+  defp read_manifest(path) do
+    with {:ok, binary} <- File.read(path),
          %{version: @manifest_version} = manifest <- safe_binary_to_term(binary) do
       manifest
     else
@@ -208,11 +243,11 @@ defmodule Mix.Tasks.Compile.Spex do
     ArgumentError -> nil
   end
 
-  defp write_manifest(view_key, entries) do
-    File.mkdir_p!(Path.dirname(manifest_path()))
+  defp write_manifest(path, view_key, entries) do
+    File.mkdir_p!(Path.dirname(path))
 
     File.write!(
-      manifest_path(),
+      path,
       :erlang.term_to_binary(%{version: @manifest_version, view: view_key, files: entries})
     )
   end
@@ -294,6 +329,10 @@ defmodule Mix.Tasks.Compile.Spex do
       else
         apply(Boundary.Mix, :load_app, [])
         view = view_mod.build()
+
+        if boundary_override && not Map.has_key?(view.classifier.boundaries, boundary_override),
+          do: throw({:missing_boundary, boundary_override})
+
         view = classify_spex_modules(view, compiled_modules, boundary_override)
 
         boundary_mod.errors(view, spex_refs)
@@ -310,6 +349,19 @@ defmodule Mix.Tasks.Compile.Spex do
     end
   rescue
     _ -> []
+  catch
+    # Filing the files by module name instead would pass what the boundary refuses.
+    {:missing_boundary, boundary} ->
+      [
+        %Mix.Task.Compiler.Diagnostic{
+          compiler_name: "boundary",
+          file: "mix.exs",
+          position: nil,
+          severity: :warning,
+          message: "the spex boundary #{inspect(boundary)} is not among the app's boundaries",
+          details: nil
+        }
+      ]
   end
 
   defp classify_spex_modules(view, spex_modules, boundary_override) do
@@ -317,7 +369,7 @@ defmodule Mix.Tasks.Compile.Spex do
     main_app = view.main_app
 
     new_module_mappings =
-      if boundary_override && Map.has_key?(boundaries, boundary_override) do
+      if boundary_override do
         # Force all spex modules into the configured boundary.
         # This is the key mechanism for black-box enforcement — spex modules
         # can only reference what this boundary's deps allow.

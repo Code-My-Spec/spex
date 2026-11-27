@@ -33,6 +33,17 @@ defmodule Mix.Tasks.Compile.SpexTest do
       assert {:ok, []} = Mix.Tasks.Compile.Spex.run(["--spex-pattern", pattern])
     end
 
+    test "a checked file's modules are unloaded, so the run that loads it does not redefine them" do
+      dir = Path.join(System.tmp_dir!(), "spex_unload_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf(dir) end)
+      module = :"Elixir.SpexUnloadProbe#{System.unique_integer([:positive])}"
+      File.write!(Path.join(dir, "probe_spex.exs"), "defmodule #{inspect(module)} do\nend\n")
+
+      assert {:ok, []} = Mix.Tasks.Compile.Spex.run(["--spex-pattern", Path.join(dir, "*.exs")])
+      refute :code.is_loaded(module)
+    end
+
     test "diagnostics/0 returns stored diagnostics" do
       # After a run, diagnostics should be available
       Mix.Tasks.Compile.Spex.run([])
